@@ -1,6 +1,7 @@
 import hashlib
 import os
 import sqlite3
+import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -136,10 +137,13 @@ async def upload(request: Request, file: UploadFile = File(...)):
     user = current_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    original = file.filename or "upload.bin"
-    stored = original
-    dest = UPLOADS / stored
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Keep only the base filename for display; never use it as a path.
+    original = os.path.basename((file.filename or "").replace("\\", "/")) or "upload.bin"
+    # Store under a random name so uploads can't escape the folder or overwrite each other.
+    stored = f"{uuid.uuid4().hex}{Path(original).suffix[:16]}"
+    dest = safe_upload_path(stored)
+    if dest is None:
+        return HTMLResponse("Bad file name.", status_code=400)
     dest.write_bytes(await file.read())
     with db() as conn:
         conn.execute(
@@ -149,12 +153,30 @@ async def upload(request: Request, file: UploadFile = File(...)):
     return RedirectResponse("/", status_code=303)
 
 
+def safe_upload_path(stored_name: str):
+    """Return the resolved path only if it stays inside UPLOADS."""
+    root = UPLOADS.resolve()
+    path = (root / stored_name).resolve()
+    if path.parent != root:
+        return None
+    return path
+
+
 @app.get("/download")
-def download(name: str):
-    path = os.path.join(str(UPLOADS), name)
-    if not os.path.isfile(path):
+def download(request: Request, name: str):
+    user = current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=303)
+    # Only serve files that this user actually uploaded, according to the database.
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM files WHERE user_id = ? AND stored_name = ?",
+            (user["id"], name),
+        ).fetchone()
+    path = safe_upload_path(row["stored_name"]) if row else None
+    if path is None or not path.is_file():
         return HTMLResponse("That file is not in the drop.", status_code=404)
-    return FileResponse(path, filename=os.path.basename(name))
+    return FileResponse(path, filename=row["original_name"])
 
 
 @app.get("/health")
